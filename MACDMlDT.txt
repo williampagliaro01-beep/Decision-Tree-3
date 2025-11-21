@@ -1,0 +1,202 @@
+from AlgorithmImports import *
+import numpy as np
+from sklearn.tree import DecisionTreeClassifier
+from sklearn.preprocessing import StandardScaler
+
+class ImprovedCasualBrownGiraffe(QCAlgorithm):
+    def Initialize(self):
+        self.SetStartDate(2010, 1, 1)
+        self.SetEndDate(2024, 9, 1)
+        self.SetCash(100000)
+        self.capitalAllocation = 0.05
+        self.maxValue = 1
+        self.symbol_data = {}
+        
+        self.spy = self.AddEquity("SPY", Resolution.Daily).Symbol
+        self.spySMA = self.SMA(self.spy, 200)
+        
+        self.UniverseSettings.Resolution = Resolution.Daily
+        self.SetUniverseSelection(CoarseFundamentalUniverseSelectionModel(self.CoarseSelectionFunction))
+        
+        self.SetWarmUp(TimeSpan.FromDays(200))
+        self.initial_filled_prices = {}
+        
+        self.next_rebalance = self.Time
+        self.next_model_train = self.Time
+        
+        self.model = DecisionTreeClassifier(max_depth=5)
+        self.scaler = StandardScaler()
+        self.is_model_trained = False
+
+    def CoarseSelectionFunction(self, coarse):
+        if self.Time < self.next_rebalance:
+            return Universe.Unchanged
+        self.next_rebalance = self.Time + timedelta(days=30)
+        
+        sorted_by_dollar_volume = sorted([x for x in coarse if x.HasFundamentalData],
+                                         key=lambda x: x.DollarVolume, reverse=True)
+        return [x.Symbol for x in sorted_by_dollar_volume[:100]]
+
+    def OnSecuritiesChanged(self, changes):
+        for security in changes.AddedSecurities:
+            symbol = security.Symbol
+            self.symbol_data[symbol] = SymbolData(self, symbol)
+        
+        for security in changes.RemovedSecurities:
+            if security.Symbol in self.symbol_data:
+                self.symbol_data.pop(security.Symbol)
+            if security.Symbol in self.initial_filled_prices:
+                self.initial_filled_prices.pop(security.Symbol)
+
+    def OnData(self, data: Slice):
+        if self.IsWarmingUp:
+            return
+
+        if self.Time >= self.next_model_train and len(self.symbol_data) > 0:
+            self.TrainModel()
+            self.next_model_train = self.Time + timedelta(days=30)
+
+        if not self.is_model_trained:
+            return
+
+        if self.Securities[self.spy].Price <= self.spySMA.Current.Value:
+            self.Liquidate()
+            return
+
+        invested = [x.Symbol for x in self.Portfolio.Values if x.Invested]
+
+        # Capital Allocation Check - Prevents over-allocation and zero quantity errors
+        if len(invested) >= (self.maxValue / self.capitalAllocation):
+            return
+
+        for symbol, symbol_data in self.symbol_data.items():
+            macd_hist = symbol_data.macd.Current.Value
+            features = self.GetFeatures(symbol_data)
+            if features is not None:
+                features_scaled = self.scaler.transform([features])
+                prediction = self.model.predict(features_scaled)[0]
+                
+                # Only log when prediction is NOT 1 (at market open to avoid spam)
+                if prediction != 1 and self.Time.hour == 9 and self.Time.minute == 30:
+                    self.Debug(f"{symbol}: Prediction = {prediction}")
+
+                if (
+                    macd_hist > 0
+                    and self.Securities[self.spy].Price > self.spySMA.Current.Value
+                    and symbol_data.fastSMA.Current.Value > symbol_data.slowSMA.Current.Value
+                    and prediction == 1
+                ):
+                    if symbol not in self.initial_filled_prices:
+                        quantity = self.CalculateOrderQuantity(symbol, self.capitalAllocation * self.maxValue)
+                        if quantity > 0:
+                            order = self.MarketOrder(symbol, quantity)
+                            if order.Status == OrderStatus.Filled:
+                                self.initial_filled_prices[symbol] = order.AverageFillPrice
+
+    def TrainModel(self):
+        X, y = [], []
+        
+        for symbol, symbol_data in self.symbol_data.items():
+            # Get historical data for training (we need at least 80 days: 50 for lookback + 30 for features)
+            history = self.History(symbol, 80, Resolution.Daily)
+            if len(history) < 80:
+                continue
+                
+            # Look at features from 30 days ago
+            features_30_days_ago = self.GetHistoricalFeatures(symbol, history, 30)
+            if features_30_days_ago is not None:
+                # Calculate future return (10 days forward from 30 days ago)
+                price_30_days_ago = history.iloc[-30]['close']
+                price_20_days_ago = history.iloc[-20]['close']  # 10 days later
+                future_return = (price_20_days_ago - price_30_days_ago) / price_30_days_ago
+                
+                X.append(features_30_days_ago)
+                # Label as 1 if future return > 3%, else 0
+                y.append(1 if future_return > 0.03 else 0)
+
+        if len(X) > 10 and len(set(y)) > 1:  # Need at least 10 samples and both 0s and 1s
+            X = self.scaler.fit_transform(X)
+            self.model.fit(X, y)
+            self.is_model_trained = True
+            # Log training results
+            ones_count = sum(y)
+            zeros_count = len(y) - ones_count
+            self.Debug(f"Model trained: {ones_count} positive, {zeros_count} negative samples")
+        else:
+            self.Debug("Insufficient training data or no variation in labels")
+
+    def GetFeatures(self, symbol_data):
+        history = self.History(symbol_data.Symbol, 101, Resolution.Daily)[:-1]
+        if len(history) < 100:
+            return None
+
+        closes = history['close'].values
+        volumes = history['volume'].values
+
+        # Safely calculate returns
+        returns = np.diff(closes) / closes[:-1]
+        returns = returns[np.isfinite(returns)]  # Remove any non-finite values
+
+        # Calculate Volume Ratio
+        volume_ratio = (np.mean(volumes[-30:]) / np.mean(volumes)) if np.mean(volumes) != 0 else 1
+
+        # Calculate SMA Ratio
+        sma_ratio = (symbol_data.fastSMA.Current.Value / symbol_data.slowSMA.Current.Value 
+                     if symbol_data.slowSMA.Current.Value != 0 else 1)
+
+        # Calculate Momentum over 20 days
+        momentum = ((closes[-1] - closes[-20]) / closes[-20] 
+                    if len(closes) >= 20 and closes[-20] != 0 else 0)
+
+        return [
+            np.mean(returns) if len(returns) > 0 else 0,
+            np.std(returns) if len(returns) > 0 else 0,
+            volume_ratio,
+            sma_ratio - 1,
+            momentum
+        ]
+
+    def GetHistoricalFeatures(self, symbol, history, days_ago):
+        """Calculate features for a specific point in the past"""
+        if len(history) < days_ago + 50:  # Need enough data for calculations
+            return None
+            
+        # Get data up to 'days_ago' point (excluding more recent data)
+        historical_data = history.iloc[:-days_ago]
+        if len(historical_data) < 50:
+            return None
+            
+        closes = historical_data['close'].values
+        volumes = historical_data['volume'].values
+        
+        # Calculate returns safely
+        returns = np.diff(closes) / closes[:-1]
+        returns = returns[np.isfinite(returns)]
+        
+        # Volume ratio (last 30 days vs all available)
+        volume_ratio = (np.mean(volumes[-30:]) / np.mean(volumes)) if np.mean(volumes) != 0 else 1
+        
+        # SMA ratio (simulate what the SMAs would have been at that point)
+        fast_sma = np.mean(closes[-50:]) if len(closes) >= 50 else closes[-1]
+        slow_sma = np.mean(closes[-100:]) if len(closes) >= 100 else np.mean(closes)
+        sma_ratio = fast_sma / slow_sma if slow_sma != 0 else 1
+        
+        # 20-day momentum
+        momentum = ((closes[-1] - closes[-20]) / closes[-20] 
+                   if len(closes) >= 20 and closes[-20] != 0 else 0)
+        
+        return [
+            np.mean(returns) if len(returns) > 0 else 0,
+            np.std(returns) if len(returns) > 0 else 0,
+            volume_ratio,
+            sma_ratio - 1,
+            momentum
+        ]
+
+class SymbolData:
+    def __init__(self, algo, symbol):
+        self.Symbol = symbol
+        self.algo = algo
+        self.macd = algo.MACD(symbol, 50, 75, 35, MovingAverageType.Exponential, Resolution.Daily)
+        self.fastSMA = algo.SMA(symbol, 50, Resolution.Daily)
+        self.slowSMA = algo.SMA(symbol, 200, Resolution.Daily)
